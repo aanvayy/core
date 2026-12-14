@@ -1,5 +1,6 @@
 """The Panasonic Viera integration."""
 
+import asyncio
 from collections.abc import Callable
 from functools import partial
 import logging
@@ -186,8 +187,13 @@ class Remote:
         self._app_id = app_id
         self._encryption_key = encryption_key
         self._input_sources = input_sources or {}
+        self._io_lock = asyncio.Lock()
         self._state_listeners: set[Callable[[], None]] = set()
-        self._last_notified_state: tuple[MediaPlayerState | None, bool] = (None, False)
+        self._last_notified_state: tuple[MediaPlayerState | None, bool, str | None] = (
+            None,
+            False,
+            None,
+        )
 
         self._control: RemoteControl | None = None
         self.state: MediaPlayerState | None = None
@@ -223,12 +229,10 @@ class Remote:
     @callback
     def _async_notify_state_listeners(self) -> None:
         """Publish changes to entities sharing this connection."""
-        current = (self.state, self.available)
+        current = (self.state, self.available, self.source)
         if current == self._last_notified_state:
             return
         self._last_notified_state = current
-        if self.source_is_assumed and self.state is not MediaPlayerState.ON:
-            self.source = None
         for listener in tuple(self._state_listeners):
             listener()
 
@@ -240,9 +244,10 @@ class Remote:
                 params["app_id"] = self._app_id
                 params["encryption_key"] = self._encryption_key
 
-            self._control = await self._hass.async_add_executor_job(
-                partial(RemoteControl, self._host, self._port, **params)
-            )
+            async with self._io_lock:
+                self._control = await self._hass.async_add_executor_job(
+                    partial(RemoteControl, self._host, self._port, **params)
+                )
 
             if during_setup:
                 await self.async_update()
@@ -265,7 +270,7 @@ class Remote:
             await self.async_create_remote_control()
             return
 
-        await self._handle_errors(self._update)
+        await self._handle_errors(self._update, update_state=True)
 
     def _update(self) -> None:
         """Retrieve the latest data."""
@@ -296,11 +301,11 @@ class Remote:
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="invalid_source"
                 )
-            self.source = None
             await self.async_send_control_key(
                 INPUT_COMMANDS[self._input_sources[source]]
             )
             self.source = source
+            self._async_notify_state_listeners()
             return
         assert self._control is not None
         await self._handle_errors(self._control.set_input, source)
@@ -334,10 +339,12 @@ class Remote:
 
     async def async_turn_on(self, context: Context | None) -> None:
         """Turn on the TV."""
+        if self.state is MediaPlayerState.ON:
+            return
         if self._on_action is not None:
             await self._on_action.async_run(context=context)
             await self.async_update()
-        elif self.state is not MediaPlayerState.ON:
+        else:
             await self.async_send_key(Keys.POWER)
             await self.async_update()
 
@@ -346,7 +353,7 @@ class Remote:
         if self.state is not MediaPlayerState.OFF:
             await self.async_send_key(Keys.POWER)
             self.state = MediaPlayerState.OFF
-            await self.async_update()
+            self._async_notify_state_listeners()
 
     async def async_set_mute(self, enable: bool) -> None:
         """Set mute based on 'enable'."""
@@ -369,7 +376,9 @@ class Remote:
         """Return device info."""
         if self._control is None:
             return None
-        device_info = await self._handle_errors(self._control.get_device_info)
+        device_info = await self._handle_errors(
+            self._control.get_device_info, update_state=True
+        )
         _LOGGER.debug("Fetched device info: %s", str(device_info))
         return device_info
 
@@ -384,9 +393,10 @@ class Remote:
             if self._control is None:
                 return None
         try:
-            device_info = await self._hass.async_add_executor_job(
-                self._control.get_device_info
-            )
+            async with self._io_lock:
+                device_info = await self._hass.async_add_executor_job(
+                    self._control.get_device_info
+                )
         except OSError as err:
             _LOGGER.error("Could not fetch the device description: %s", err)
             return None
@@ -394,37 +404,55 @@ class Remote:
             return device_info
 
     async def _handle_errors[_R, *_Ts](
-        self, func: Callable[[*_Ts], _R], *args: *_Ts
+        self, func: Callable[[*_Ts], _R], *args: *_Ts, update_state: bool = False
     ) -> _R | None:
         """Handle errors from func, set available and reconnect if needed."""
         try:
-            result = await self._hass.async_add_executor_job(func, *args)
-        except EncryptionRequired:
+            async with self._io_lock:
+                result = await self._hass.async_add_executor_job(func, *args)
+        except EncryptionRequired as err:
             _LOGGER.error(
                 "The connection couldn't be encrypted. Please reconfigure your TV"
             )
             self.available = False
+            if not update_state:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                ) from err
             return None
         except (SOAPError, HTTPError) as err:
             _LOGGER.debug("An error occurred: %s", err)
+            if not update_state:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                ) from err
             self.state = MediaPlayerState.OFF
             self.available = True
             await self.async_create_remote_control()
             return None
         except (URLError, OSError) as err:
             _LOGGER.debug("An error occurred: %s", err)
+            if not update_state:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                ) from err
             self.state = MediaPlayerState.OFF
             self.available = self._on_action is not None
             await self.async_create_remote_control()
             return None
-        except Exception:
+        except Exception as err:
             _LOGGER.exception("An unknown error occurred")
+            if not update_state:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                ) from err
             self.state = MediaPlayerState.OFF
             self.available = self._on_action is not None
             return None
         else:
-            self.state = MediaPlayerState.ON
-            self.available = True
+            if update_state:
+                self.state = MediaPlayerState.ON
+                self.available = True
             return result
         finally:
             self._async_notify_state_listeners()

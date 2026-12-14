@@ -2,16 +2,18 @@
 
 from unittest.mock import Mock, patch
 
-from panasonic_viera import TV_TYPE_ENCRYPTED, TV_TYPE_NONENCRYPTED
+from panasonic_viera import TV_TYPE_ENCRYPTED, TV_TYPE_NONENCRYPTED, SOAPError
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from homeassistant.components.panasonic_viera.const import (
+    ATTR_DEVICE_INFO,
     ATTR_FRIENDLY_NAME,
     ATTR_MODEL_NUMBER,
     ATTR_UDN,
     CONF_APP_ID,
     CONF_ENCRYPTION_KEY,
+    CONF_INPUT_SOURCES,
     CONF_ON_ACTION,
     DEFAULT_MANUFACTURER,
     DEFAULT_MODEL_NUMBER,
@@ -134,3 +136,22 @@ async def init_integration(hass: HomeAssistant, mock_remote: Mock) -> MockConfig
     await hass.async_block_till_done()
 
     return mock_entry
+
+
+LEGACY_INPUT_SOURCES = {"Apple TV": "HDMI2", "Cast": "HDMI3"}
+
+
+@pytest.fixture
+async def legacy_entry(hass: HomeAssistant, mock_remote: Mock) -> MockConfigEntry:
+    """Set up explicit sources on a TV without PAC input discovery."""
+    mock_remote.list_inputs.side_effect = SOAPError()
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MOCK_DEVICE_INFO[ATTR_UDN],
+        data={**MOCK_CONFIG_DATA, ATTR_DEVICE_INFO: MOCK_DEVICE_INFO},
+        options={CONF_INPUT_SOURCES: LEGACY_INPUT_SOURCES},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry

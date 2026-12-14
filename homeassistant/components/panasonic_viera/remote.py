@@ -60,6 +60,14 @@ class PanasonicVieraRemoteEntity(RemoteEntity):
         self._device_info = device_info
         self._mac = mac
 
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Follow the same power updates as the media player."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self._remote.async_add_state_listener(self.async_write_ha_state)
+        )
+
     @property
     @override
     def unique_id(self) -> str | None:

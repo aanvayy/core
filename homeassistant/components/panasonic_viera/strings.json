@@ -56,7 +56,7 @@
   },
   "exceptions": {
     "command_failed": {
-      "message": "The TV did not accept the network command."
+      "message": "The TV did not confirm the network command. It may have been applied."
     },
     "invalid_source": {
       "message": "The requested input is not configured."

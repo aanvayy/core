@@ -33,22 +33,6 @@ PLAYER = "media_player.panasonic_viera_tv"
 SOURCES = {"Apple TV": "HDMI2", "Cast": "HDMI3"}
 
 
-@pytest.fixture
-async def legacy_entry(hass: HomeAssistant, mock_remote: Mock) -> MockConfigEntry:
-    """Set up explicit sources on a TV without PAC input discovery."""
-    mock_remote.list_inputs.side_effect = SOAPError()
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id=MOCK_DEVICE_INFO[ATTR_UDN],
-        data={**MOCK_CONFIG_DATA, ATTR_DEVICE_INFO: MOCK_DEVICE_INFO},
-        options={CONF_INPUT_SOURCES: SOURCES},
-    )
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    return entry
-
-
 @pytest.mark.usefixtures("legacy_entry")
 async def test_named_inputs(hass: HomeAssistant, mock_remote: Mock) -> None:
     """Expose real command choices without inventing initial input feedback."""
@@ -124,7 +108,7 @@ async def test_unknown_input_sends_nothing(
 
 
 @pytest.mark.usefixtures("legacy_entry")
-async def test_failed_input_clears_assumption(
+async def test_failed_input_keeps_last_success(
     hass: HomeAssistant, mock_remote: Mock
 ) -> None:
     """A failed command must not be presented as a successful input change."""
@@ -144,8 +128,9 @@ async def test_failed_input_clears_assumption(
             blocking=True,
         )
     mock_remote.send_key.assert_called_once_with(Keys.HMDI_3.value)
-    assert ATTR_INPUT_SOURCE not in hass.states.get(PLAYER).attributes
-    assert hass.states.get("button.panasonic_viera_tv_up").state == "unavailable"
+    assert hass.states.get(PLAYER).attributes[ATTR_INPUT_SOURCE] == "Apple TV"
+    assert hass.states.get(PLAYER).state == "on"
+    assert hass.states.get("button.panasonic_viera_tv_up").state != "unavailable"
 
 
 async def test_off_input_never_wakes_tv(hass: HomeAssistant, mock_remote: Mock) -> None:
@@ -187,7 +172,7 @@ async def test_reload_keeps_controls(
     legacy_entry: MockConfigEntry,
     entity_registry: er.EntityRegistry,
 ) -> None:
-    """A reload retains button identities/device and resets unverified input state."""
+    """A reload retains device identities and the last requested input."""
     registry = entity_registry
     before = registry.async_get("button.panasonic_viera_tv_up")
     await hass.services.async_call(
@@ -214,7 +199,7 @@ async def test_reload_keeps_controls(
         )
         == 8
     )
-    assert ATTR_INPUT_SOURCE not in hass.states.get(PLAYER).attributes
+    assert hass.states.get(PLAYER).attributes[ATTR_INPUT_SOURCE] == "Cast"
     mock_remote.send_key.assert_not_called()
 
 

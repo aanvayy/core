@@ -7,6 +7,7 @@ from panasonic_viera import Keys
 
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
+    ATTR_INPUT_SOURCE,
     BrowseMedia,
     MediaPlayerDeviceClass,
     MediaPlayerEntity,
@@ -19,6 +20,7 @@ from homeassistant.const import CONF_MAC, CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import PanasonicVieraConfigEntry
 from .const import (
@@ -51,7 +53,7 @@ async def async_setup_entry(
     async_add_entities([tv_device])
 
 
-class PanasonicVieraTVEntity(MediaPlayerEntity):
+class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
     """Representation of a Panasonic Viera TV."""
 
     _attr_supported_features = (
@@ -86,6 +88,32 @@ class PanasonicVieraTVEntity(MediaPlayerEntity):
             self._attr_unique_id = device_info[ATTR_UDN]
         else:
             self._attr_name = name
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Restore only mapped input assumptions and follow shared power updates."""
+        await super().async_added_to_hass()
+        if (
+            self._remote.source_is_assumed
+            and (last_state := await self.async_get_last_state()) is not None
+            and (source := last_state.attributes.get(ATTR_INPUT_SOURCE))
+            in (self._remote.source_list or [])
+        ):
+            self._remote.source = source
+        self.async_on_remove(
+            self._remote.async_add_state_listener(self.async_write_ha_state)
+        )
+
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Keep the last requested legacy input visible through standby."""
+        if not self._remote.source_is_assumed:
+            return None
+        attributes: dict[str, Any] = {"source_is_assumed": True}
+        if self._remote.source is not None:
+            attributes[ATTR_INPUT_SOURCE] = self._remote.source
+        return attributes
 
     @property
     @override
