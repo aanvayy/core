@@ -49,10 +49,9 @@ from homeassistant.helpers.group import IntegrationSpecificGroup
 from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
 from homeassistant.helpers.service_info.mqtt import ReceivePayloadType
 from homeassistant.helpers.typing import (
-    UNDEFINED,
     ConfigType,
     DiscoveryInfoType,
-    UndefinedType,
+    Undefined,
     VolSchemaType,
 )
 from homeassistant.util.json import json_loads
@@ -374,6 +373,8 @@ def async_setup_entity_entry_helper(  # noqa: C901
                 hass,
                 DOMAIN,
                 subentry_id,
+                config_entry_id=entry.entry_id,
+                config_subentry_id=subentry_id,
                 issue_domain=DOMAIN,
                 is_fixable=True,
                 severity=IssueSeverity.WARNING,
@@ -937,6 +938,13 @@ async def async_clear_discovery_topic_if_entity_removed(
 ) -> None:
     """Clear the discovery topic if the entity is removed."""
     if event.data["action"] == "remove":
+        disabled_entities = hass.data[DATA_MQTT].discovery_discovered_and_disabled
+        if (
+            discovery_hash := disabled_entities.get_discovery_hash(
+                (registry_entry.domain, DOMAIN, registry_entry.unique_id)
+            )
+        ) is not None:
+            del disabled_entities[discovery_hash]
         # publish empty payload to config topic to avoid re-adding
         await async_remove_entity_discovery_payload(
             hass,
@@ -1389,7 +1397,6 @@ class MqttDiscoveryUpdateMixin(Entity):
             send_discovery_done(self.hass, self._discovery_data)
             return
 
-        debug_info.update_entity_discovery_data(self.hass, payload, self.entity_id)
         if not payload:
             # Empty payload: Remove component
             if self._migrate_discovery is None:
@@ -1609,8 +1616,8 @@ def _resolve_via_device_id(
     if any(
         device.id == via_device.id
         for device in device_registry.async_get_devices(
-            identifiers=None if identifiers is UNDEFINED else identifiers,
-            connections=None if connections is UNDEFINED else connections,
+            identifiers=None if identifiers is Undefined else identifiers,
+            connections=None if connections is Undefined else connections,
             config_entry_id=config_entry.entry_id,
         )
     ):
@@ -1709,7 +1716,6 @@ class MqttEntityDeviceInfo(Entity):
                     self.hass,
                     device.id,
                     config_entry_id,
-                    include_disabled_entities=True,
                 ),
                 "mqtt cleanup parent device",
             )
@@ -1744,7 +1750,6 @@ class MqttEntityDeviceInfo(Entity):
                 hass,
                 unused_device_id,
                 self._config_entry.entry_id,
-                include_disabled_entities=True,
             ),
             "mqtt cleanup device of aborted entity",
         )
@@ -1795,7 +1800,6 @@ class MqttEntityDeviceInfo(Entity):
             self.hass,
             old_device_id,
             self._config_entry.entry_id,
-            include_disabled_entities=True,
         )
 
     @property
@@ -1939,7 +1943,7 @@ class MqttEntity(
             )
             entity_registry.async_update_entity(
                 recreated_entry.entity_id,
-                disabled_by=None if reenable_condition else UNDEFINED,
+                disabled_by=None if reenable_condition else Undefined,
                 hidden_by=hidden_by,
             )
 
@@ -1983,12 +1987,11 @@ class MqttEntity(
         await self._async_finish_update_config()
         self._subscriptions = {}
         self._prepare_subscribe_topics()
-        if self._subscriptions:
-            self._sub_state = subscription.async_prepare_subscribe_topics(
-                self.hass,
-                self._sub_state,
-                self._subscriptions,
-            )
+        self._sub_state = subscription.async_prepare_subscribe_topics(
+            self.hass,
+            self._sub_state,
+            self._subscriptions,
+        )
         await self._subscribe_topics()
         await self.mqtt_async_added_to_hass()
         self._added_to_hass = True
@@ -2010,7 +2013,6 @@ class MqttEntity(
             self.hass,
             previous_device_id,
             self._config_entry.entry_id,
-            include_disabled_entities=True,
         )
 
     async def mqtt_async_added_to_hass(self) -> None:
@@ -2040,6 +2042,11 @@ class MqttEntity(
             # Cancel the update, the entity keeps its current config and device
             _log_device_info_error(err)
             return
+        # The debug info shares the discovery data that holds the current payload,
+        # so it is only updated when the update is accepted
+        debug_info.update_entity_discovery_data(
+            self.hass, discovery_payload, self.entity_id
+        )
         self._config = config
         self._setup_from_config(self._config)
         self._setup_common_attributes_from_config(self._config)
@@ -2050,12 +2057,12 @@ class MqttEntity(
         self.availability_prepare_discovery_update(config)
         self._subscriptions = {}
         self._prepare_subscribe_topics()
-        if self._subscriptions:
-            self._sub_state = subscription.async_prepare_subscribe_topics(
-                self.hass,
-                self._sub_state,
-                self._subscriptions,
-            )
+        # Also when empty, to unsubscribe topics removed by the update
+        self._sub_state = subscription.async_prepare_subscribe_topics(
+            self.hass,
+            self._sub_state,
+            self._subscriptions,
+        )
 
         # Finalize MQTT subscriptions
         await self.attributes_discovery_update(config)
@@ -2108,9 +2115,9 @@ class MqttEntity(
 
     def _set_entity_name(self, config: ConfigType) -> None:
         """Help setting the entity name if needed."""
-        entity_name: str | UndefinedType | None = config.get(CONF_NAME, UNDEFINED)
+        entity_name: str | Undefined | None = config.get(CONF_NAME, Undefined)
         # Only set _attr_name if it is needed
-        if entity_name is not UNDEFINED:
+        if entity_name is not Undefined:
             self._attr_name = entity_name
         elif not self._default_to_device_class_name():
             # Assign the default name
@@ -2156,13 +2163,13 @@ class MqttEntity(
 
     @callback
     def _attrs_have_changed(
-        self, attrs_snapshot: tuple[tuple[str, Any | UndefinedType], ...]
+        self, attrs_snapshot: tuple[tuple[str, Any | Undefined], ...]
     ) -> bool:
         """Return True if attributes on entity changed or if update is forced."""
         if self._attr_force_update:
             return True
         for attribute, last_value in attrs_snapshot:
-            if getattr(self, attribute, UNDEFINED) != last_value:
+            if getattr(self, attribute, Undefined) != last_value:
                 return True
         return False
 
@@ -2176,8 +2183,8 @@ class MqttEntity(
     ) -> None:
         """Process the message callback."""
         if attributes is not None:
-            attrs_snapshot: tuple[tuple[str, Any | UndefinedType], ...] = tuple(
-                (attribute, getattr(self, attribute, UNDEFINED))
+            attrs_snapshot: tuple[tuple[str, Any | Undefined], ...] = tuple(
+                (attribute, getattr(self, attribute, Undefined))
                 for attribute in attributes
             )
         mqtt_data = self.hass.data[DATA_MQTT]
