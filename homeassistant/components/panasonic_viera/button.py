@@ -85,6 +85,12 @@ class PanasonicVieraButton(ButtonEntity):
             and self._remote.state is MediaPlayerState.ON
         )
 
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, str]:
+        """Identify the native key independently of an owner entity rename."""
+        return {"key": self.entity_description.key}
+
     @override
     async def async_added_to_hass(self) -> None:
         """Follow shared availability without an additional polling loop."""

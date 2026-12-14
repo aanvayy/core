@@ -11,6 +11,7 @@ from homeassistant.components.media_player import (
     ATTR_INPUT_SOURCE,
     ATTR_INPUT_SOURCE_LIST,
     MediaPlayerEntityFeature,
+    MediaPlayerState,
 )
 from homeassistant.components.panasonic_viera.const import (
     ATTR_DEVICE_INFO,
@@ -279,18 +280,18 @@ async def navigation_bridge(hass: HomeAssistant, legacy_entry: MockConfigEntry) 
 @pytest.mark.parametrize(
     ("key", "command"),
     [
-        ("arrow_up", Keys.UP),
-        ("arrow_down", Keys.DOWN),
-        ("arrow_left", Keys.LEFT),
-        ("arrow_right", Keys.RIGHT),
-        ("select", Keys.ENTER),
-        ("back", Keys.BACK),
+        ("arrow_up", Keys.UP.value),
+        ("arrow_down", Keys.DOWN.value),
+        ("arrow_left", Keys.LEFT.value),
+        ("arrow_right", Keys.RIGHT.value),
+        ("select", Keys.ENTER.value),
+        ("back", Keys.BACK.value),
         ("exit", Keys.EXIT),
         ("information", Keys.INFO),
     ],
 )
 async def test_homekit_navigation_route(
-    hass: HomeAssistant, mock_remote: Mock, key: str, command: Keys
+    hass: HomeAssistant, mock_remote: Mock, key: str, command: Keys | str
 ) -> None:
     """HomeKit keys reach the same physical device without hardcoded entity IDs."""
     hass.bus.async_fire(
@@ -311,6 +312,69 @@ async def test_homekit_navigation_ignores_other_controls(
     """Unrelated TVs, power and transport keys are never rerouted."""
     hass.bus.async_fire(
         "homekit_tv_remote_key_pressed", {"entity_id": entity, "key_name": key}
+    )
+    await hass.async_block_till_done()
+    mock_remote.send_key.assert_not_called()
+
+
+@pytest.mark.usefixtures("navigation_bridge")
+@pytest.mark.parametrize(
+    ("key", "command"),
+    [
+        ("arrow_up", Keys.UP),
+        ("arrow_down", Keys.DOWN),
+        ("arrow_left", Keys.LEFT),
+        ("arrow_right", Keys.RIGHT),
+        ("select", Keys.ENTER),
+        ("back", Keys.BACK),
+    ],
+)
+async def test_homekit_navigation_with_disabled_remote(
+    hass: HomeAssistant,
+    mock_remote: Mock,
+    entity_registry: er.EntityRegistry,
+    key: str,
+    command: Keys,
+) -> None:
+    """Native navigation remains usable with the duplicate remote disabled."""
+    entity_registry.async_update_entity(
+        "remote.panasonic_viera_tv", disabled_by=er.RegistryEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("remote.panasonic_viera_tv") is None
+    hass.bus.async_fire(
+        "homekit_tv_remote_key_pressed", {"entity_id": PLAYER, "key_name": key}
+    )
+    await hass.async_block_till_done()
+    mock_remote.send_key.assert_called_once_with(command.value)
+
+
+@pytest.mark.usefixtures("navigation_bridge")
+async def test_homekit_navigation_follows_button_rename(
+    hass: HomeAssistant, mock_remote: Mock, entity_registry: er.EntityRegistry
+) -> None:
+    """Routing uses device/key identity rather than a button's entity ID."""
+    entity_registry.async_update_entity(
+        "button.panasonic_viera_tv_up", new_entity_id="button.my_tv_up"
+    )
+    await hass.async_block_till_done()
+    hass.bus.async_fire(
+        "homekit_tv_remote_key_pressed", {"entity_id": PLAYER, "key_name": "arrow_up"}
+    )
+    await hass.async_block_till_done()
+    mock_remote.send_key.assert_called_once_with(Keys.UP.value)
+
+
+@pytest.mark.usefixtures("navigation_bridge")
+async def test_homekit_navigation_never_wakes_standby(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """A navigation event never wakes a TV in standby."""
+    mock_remote.get_mute.side_effect = SOAPError()
+    await legacy_entry.runtime_data.async_update()
+    assert legacy_entry.runtime_data.state is MediaPlayerState.OFF
+    hass.bus.async_fire(
+        "homekit_tv_remote_key_pressed", {"entity_id": PLAYER, "key_name": "arrow_up"}
     )
     await hass.async_block_till_done()
     mock_remote.send_key.assert_not_called()
