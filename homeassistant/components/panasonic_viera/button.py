@@ -6,7 +6,6 @@ from typing import override
 from panasonic_viera import Keys
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
-from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -82,7 +81,8 @@ class PanasonicVieraButton(ButtonEntity):
         return (
             super().available
             and self._remote.available
-            and self._remote.state is MediaPlayerState.ON
+            and self._remote.network_ready
+            and self._remote.power_transition != "stopping"
         )
 
     @property

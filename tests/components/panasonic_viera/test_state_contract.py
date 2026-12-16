@@ -2,17 +2,22 @@
 
 import asyncio
 from collections.abc import Callable
+from datetime import timedelta
 from http.client import IncompleteRead
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.error import HTTPError, URLError
 
 from panasonic_viera import Keys, SOAPError
 import pytest
-from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    mock_restore_cache,
+)
 
 from homeassistant.components.media_player import ATTR_INPUT_SOURCE, MediaPlayerState
-from homeassistant.components.panasonic_viera import Remote
+from homeassistant.components.panasonic_viera import POWER_TRANSITION_TIMEOUT, Remote
 from homeassistant.components.panasonic_viera.const import (
     ATTR_DEVICE_INFO,
     ATTR_UDN,
@@ -22,6 +27,7 @@ from homeassistant.components.panasonic_viera.const import (
 from homeassistant.const import ATTR_ASSUMED_STATE, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from .conftest import MOCK_CONFIG_DATA, MOCK_DEVICE_INFO
 from .test_controls import PLAYER, SOURCES
@@ -109,17 +115,181 @@ async def test_turn_on_already_on_sends_no_power_toggle(
 
 
 @pytest.mark.usefixtures("legacy_entry")
-async def test_failed_power_off_keeps_last_known_on(
-    hass: HomeAssistant, mock_remote: Mock
+async def test_failed_power_off_reconciles_after_bounded_wait(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
 ) -> None:
-    """A failed power response cannot be reported as confirmed Off."""
+    """An uncertain toggle is not retried and cannot hide a failed shutdown forever."""
+    observed = asyncio.Event()
+
+    def observe() -> bool:
+        hass.loop.call_soon_threadsafe(observed.set)
+        return False
+
+    mock_remote.get_mute.side_effect = observe
     mock_remote.send_key.side_effect = URLError("timeout")
+    task = asyncio.create_task(legacy_entry.runtime_data.async_turn_off())
+    await observed.wait()
+    assert hass.states.get(PLAYER).state == STATE_OFF
+    assert hass.states.get(PLAYER).attributes["power_transition"] == "stopping"
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=POWER_TRANSITION_TIMEOUT + 1)
+    )
     with pytest.raises(HomeAssistantError):
-        await hass.services.async_call(
-            "media_player", "turn_off", {"entity_id": PLAYER}, blocking=True
-        )
+        await task
     assert hass.states.get(PLAYER).state == STATE_ON
     assert hass.states.get(REMOTE).state == STATE_ON
+    mock_remote.send_key.assert_called_once_with(Keys.POWER.value)
+
+
+async def test_early_input_waits_without_power_snapback(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """Startup exposes On immediately but sends the selected input only when ready."""
+    remote = legacy_entry.runtime_data
+    remote._on_action = Mock(async_run=AsyncMock(), async_stop=AsyncMock())
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wake(**kwargs: Any) -> None:
+        started.set()
+        await finish.wait()
+
+    remote._on_action = Mock(
+        async_run=AsyncMock(side_effect=wake), async_stop=AsyncMock()
+    )
+    on = asyncio.create_task(remote.async_turn_on(None))
+    await started.wait()
+    assert hass.states.get(PLAYER).state == STATE_ON
+    assert hass.states.get(REMOTE).state == STATE_ON
+    assert hass.states.get(PLAYER).attributes["network_ready"] is False
+    assert hass.states.get(PLAYER).attributes["power_transition"] == "starting"
+    source = asyncio.create_task(remote.async_select_source("Cast"))
+    await asyncio.sleep(0)
+    assert not source.done()
+    await remote.async_turn_on(None)
+    await remote.async_update()
+    assert hass.states.get(PLAYER).state == STATE_ON
+    mock_remote.send_key.assert_not_called()
+    mock_remote.get_mute.side_effect = None
+    await remote.async_update()
+    await source
+    assert hass.states.get(PLAYER).attributes["network_ready"] is True
+    assert hass.states.get(PLAYER).attributes["power_transition"] is None
+    assert hass.states.get(PLAYER).attributes[ATTR_INPUT_SOURCE] == "Cast"
+    mock_remote.send_key.assert_called_once_with(Keys.HMDI_3.value)
+    remote._on_action.async_run.assert_awaited_once()
+    finish.set()
+    await on
+
+
+async def test_shutdown_polls_do_not_bounce_back_on(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """A still-live TV during shutdown cannot undo the requested Off presentation."""
+    remote = legacy_entry.runtime_data
+    await hass.services.async_call(
+        "media_player", "turn_off", {"entity_id": PLAYER}, blocking=True
+    )
+    for _ in range(2):
+        await remote.async_update()
+        assert hass.states.get(PLAYER).state == STATE_OFF
+        assert hass.states.get(REMOTE).state == STATE_OFF
+        assert hass.states.get(PLAYER).attributes["power_transition"] == "stopping"
+        assert hass.states.get("button.panasonic_viera_tv_up").state == "unavailable"
+    await remote.async_turn_off()
+    mock_remote.send_key.assert_called_once_with(Keys.POWER.value)
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    assert hass.states.get(PLAYER).state == STATE_OFF
+    assert hass.states.get(PLAYER).attributes["power_transition"] is None
+    assert hass.states.get(PLAYER).attributes["network_ready"] is False
+
+
+async def test_incomplete_shutdown_response_confirmed_by_poll(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """A dropped POWER response followed by standby is successful without retry."""
+    mock_remote.send_key.side_effect = IncompleteRead(b"", 10)
+    mock_remote.get_mute.side_effect = SOAPError()
+    await legacy_entry.runtime_data.async_turn_off()
+    assert hass.states.get(PLAYER).state == STATE_OFF
+    assert hass.states.get(PLAYER).attributes["power_transition"] is None
+    mock_remote.send_key.assert_called_once_with(Keys.POWER.value)
+
+
+async def test_startup_timeout_releases_early_input_without_sending(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """A failed startup clears optimism and rejects queued input without a wake retry."""
+    remote = legacy_entry.runtime_data
+    remote._on_action = Mock(async_run=AsyncMock(), async_stop=AsyncMock())
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    remote._on_action = Mock(async_run=AsyncMock(), async_stop=AsyncMock())
+    await remote.async_turn_on(None)
+    source = asyncio.create_task(remote.async_select_source("Cast"))
+    await asyncio.sleep(0)
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=POWER_TRANSITION_TIMEOUT + 1)
+    )
+    with pytest.raises(HomeAssistantError):
+        await source
+    assert hass.states.get(PLAYER).state == STATE_OFF
+    assert hass.states.get(PLAYER).attributes["power_transition"] is None
+    mock_remote.send_key.assert_not_called()
+
+
+async def test_opposite_power_waits_for_prior_transition(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """An On during shutdown waits for standby instead of issuing another toggle early."""
+    remote = legacy_entry.runtime_data
+    await remote.async_turn_off()
+    on = asyncio.create_task(remote.async_turn_on(None))
+    await asyncio.sleep(0)
+    mock_remote.send_key.assert_called_once_with(Keys.POWER.value)
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    mock_remote.get_mute.side_effect = None
+    await on
+    assert mock_remote.send_key.call_count == 2
+    assert hass.states.get(PLAYER).state == STATE_ON
+
+
+async def test_unload_releases_transition_and_queued_source(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """Entry unload removes its timer and releases controls waiting for startup."""
+    remote = legacy_entry.runtime_data
+    remote._on_action = Mock(async_run=AsyncMock(), async_stop=AsyncMock())
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    remote._on_action = Mock(async_run=AsyncMock(), async_stop=AsyncMock())
+    await remote.async_turn_on(None)
+    source = asyncio.create_task(remote.async_select_source("Cast"))
+    await asyncio.sleep(0)
+    assert await hass.config_entries.async_unload(legacy_entry.entry_id)
+    with pytest.raises(HomeAssistantError):
+        await source
+    assert remote._cancel_power_timeout is None
+    mock_remote.send_key.assert_not_called()
+
+
+async def test_latest_power_request_supersedes_queued_opposite(
+    hass: HomeAssistant, mock_remote: Mock, legacy_entry: MockConfigEntry
+) -> None:
+    """Off/On/Off during shutdown must not run an obsolete queued On later."""
+    remote = legacy_entry.runtime_data
+    await remote.async_turn_off()
+    on = asyncio.create_task(remote.async_turn_on(None))
+    await asyncio.sleep(0)
+    await remote.async_turn_off()
+    mock_remote.get_mute.side_effect = SOAPError()
+    await remote.async_update()
+    await on
+    assert hass.states.get(PLAYER).state == STATE_OFF
     mock_remote.send_key.assert_called_once_with(Keys.POWER.value)
 
 

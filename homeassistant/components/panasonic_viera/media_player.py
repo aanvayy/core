@@ -106,13 +106,16 @@ class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
 
     @property
     @override
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Keep the last requested legacy input visible through standby."""
-        if not self._remote.source_is_assumed:
-            return None
-        attributes: dict[str, Any] = {"source_is_assumed": True}
-        if self._remote.source is not None:
-            attributes[ATTR_INPUT_SOURCE] = self._remote.source
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Separate network readiness from a requested power transition."""
+        attributes: dict[str, Any] = {
+            "network_ready": self._remote.network_ready,
+            "power_transition": self._remote.power_transition,
+        }
+        if self._remote.source_is_assumed:
+            attributes["source_is_assumed"] = True
+            if self._remote.source is not None:
+                attributes[ATTR_INPUT_SOURCE] = self._remote.source
         return attributes
 
     @property
@@ -128,7 +131,7 @@ class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
     @override
     def state(self) -> MediaPlayerState | None:
         """Return the state of the device."""
-        return self._remote.state
+        return self._remote.reported_state
 
     @property
     @override

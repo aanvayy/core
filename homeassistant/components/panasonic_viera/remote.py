@@ -106,7 +106,7 @@ class PanasonicVieraRemoteEntity(RemoteEntity):
     @override
     def is_on(self) -> bool:
         """Return true if device is on."""
-        return self._remote.state == STATE_ON
+        return self._remote.reported_state == STATE_ON
 
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
