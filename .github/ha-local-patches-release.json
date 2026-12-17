@@ -1,11 +1,11 @@
 {
-  "artifact_run_id": null,
-  "artifact_url": null,
-  "build_version": "2026.12.2.10",
-  "parent_commit": "ba6b3a6fbdfb542e60f2dbfea57bb50feb238f16",
-  "patch_sha256": "85e5617d4ba09ea39ed4a159ce49d2c92cd64d461e96eb2e44eb17a6a8ba6e22",
+  "artifact_run_id": "50099458618",
+  "artifact_url": "https://github.com/aanvayy/core/actions/runs/50099458618/artifacts/17137324096",
+  "build_version": "2026.12.2.11",
+  "parent_commit": "97511bf60dd9479e1eccd67ab627bd606420dcf9",
+  "patch_sha256": "188c357efe71c446cc1de30dee6a3a812ce45a7c1f48f0284f0e0b8ecbc5670f",
   "pipeline_version": 1,
-  "revision": 10,
+  "revision": 11,
   "upstream_commit": "9bb855bb1b7c3ac0427c71e3f6a77af9b6a27dcd",
   "upstream_tag": "2026.12.2"
 }
