@@ -55,6 +55,9 @@
     }
   },
   "exceptions": {
+    "power_unconfirmed": {
+      "message": "The TV did not confirm the requested power state before the wait expired. No power command was retried."
+    },
     "command_failed": {
       "message": "The TV did not confirm the network command. It may have been applied."
     },

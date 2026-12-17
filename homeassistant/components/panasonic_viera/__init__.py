@@ -43,6 +43,11 @@ _LOGGER = logging.getLogger(__name__)
 # Bound optimistic power reporting; normal entity polling confirms readiness.
 POWER_TRANSITION_TIMEOUT = 75
 
+
+class _RequestSuperseded(Exception):
+    """A later user request made a queued input obsolete."""
+
+
 CONFIG_SCHEMA = probatio.Schema(
     {
         DOMAIN: probatio.All(
@@ -198,19 +203,18 @@ class Remote:
         self._power_request = 0
         self._closed = False
         self._power_target: MediaPlayerState | None = None
+        self._requested_power: MediaPlayerState | None = None
         self._cancel_power_timeout: Callable[[], None] | None = None
         self._power_settled = asyncio.Event()
         self._power_settled.set()
-        self._network_ready = asyncio.Event()
+        self._changed = asyncio.Event()
+        self._source_epoch = 0
+        self._source_request = 0
+        self._source_request_epoch = 0
+        self.requested_source: str | None = None
+        self.source_request_status: str | None = None
         self._state_listeners: set[Callable[[], None]] = set()
-        self._last_notified_state: tuple[
-            MediaPlayerState | None, bool, str | None, MediaPlayerState | None
-        ] = (
-            None,
-            False,
-            None,
-            None,
-        )
+        self._last_notified_state: tuple[Any, ...] | None = None
 
         self._control: RemoteControl | None = None
         self.state: MediaPlayerState | None = None
@@ -233,7 +237,20 @@ class Remote:
     @property
     def reported_state(self) -> MediaPlayerState | None:
         """Keep the requested power visible while the network catches up."""
-        return self._power_target or self.state
+        return self._requested_power or self.state
+
+    @property
+    def reported_source(self) -> str | None:
+        """Keep a queued choice visible without treating it as sent or confirmed."""
+        if (
+            self.source_is_assumed
+            and self.source_request_status in ("queued", "sending")
+            and self._source_request_epoch == self._source_epoch
+            and not self._closed
+            and self._requested_power is not MediaPlayerState.OFF
+        ):
+            return self.requested_source
+        return self.source
 
     @property
     def network_ready(self) -> bool:
@@ -243,9 +260,11 @@ class Remote:
     @property
     def power_transition(self) -> str | None:
         """Describe an unconfirmed power request."""
-        if self._power_target is None:
+        if self._requested_power is None:
             return None
-        return "starting" if self._power_target is MediaPlayerState.ON else "stopping"
+        return (
+            "starting" if self._requested_power is MediaPlayerState.ON else "stopping"
+        )
 
     @callback
     def _async_finish_power_transition(self) -> None:
@@ -253,7 +272,10 @@ class Remote:
         if self._cancel_power_timeout is not None:
             self._cancel_power_timeout()
             self._cancel_power_timeout = None
+        previous = self._power_target
         self._power_target = None
+        if self._requested_power in (previous, self.state):
+            self._requested_power = None
         self._power_settled.set()
 
     @callback
@@ -280,27 +302,34 @@ class Remote:
     async def async_shutdown(self) -> None:
         """Release transition waiters and stop the entry-owned wake action."""
         self._closed = True
+        self._source_epoch += 1
+        self._requested_power = None
         self._async_finish_power_transition()
+        self._async_notify_state_listeners()
         if self._on_action is not None:
             await self._on_action.async_stop()
+        # Do not let a reloaded entry race work still running in the executor.
+        async with self._io_lock:
+            pass
 
-    async def _async_wait_for_network(self) -> None:
-        """Defer early controls only while an explicit On request is pending."""
-        if self._power_target is MediaPlayerState.ON and not self.network_ready:
-            ready = asyncio.create_task(self._network_ready.wait())
-            settled = asyncio.create_task(self._power_settled.wait())
-            try:
-                await asyncio.wait(
-                    {ready, settled}, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                ready.cancel()
-                settled.cancel()
-                await asyncio.gather(ready, settled, return_exceptions=True)
+    async def _async_wait_for_network(
+        self, before_call: Callable[[], None] | None = None
+    ) -> None:
+        """Defer controls until the requested power operation has settled."""
+        while (
+            (self._power_target is not None or self._requested_power is not None)
+            and not self._closed
+            and self._requested_power is not MediaPlayerState.OFF
+        ):
+            if before_call is not None:
+                before_call()
+            await self._changed.wait()
+        if before_call is not None:
+            before_call()
         if (
             self._closed
             or not self.network_ready
-            or self._power_target is MediaPlayerState.OFF
+            or self._requested_power is MediaPlayerState.OFF
             or self._control is None
         ):
             raise HomeAssistantError(
@@ -323,13 +352,21 @@ class Remote:
     @callback
     def _async_notify_state_listeners(self) -> None:
         """Publish changes to entities sharing this connection."""
-        if self.network_ready:
-            self._network_ready.set()
-        else:
-            self._network_ready.clear()
         if self._power_target is not None and self._power_target is self.state:
             self._async_finish_power_transition()
-        current = (self.state, self.available, self.source, self._power_target)
+        if self._power_target is None and self._requested_power is self.state:
+            self._requested_power = None
+        self._changed.set()
+        self._changed = asyncio.Event()
+        current = (
+            self.state,
+            self.available,
+            self.source,
+            self._power_target,
+            self._requested_power,
+            self.requested_source,
+            self.source_request_status,
+        )
         if current == self._last_notified_state:
             return
         self._last_notified_state = current
@@ -344,10 +381,9 @@ class Remote:
                 params["app_id"] = self._app_id
                 params["encryption_key"] = self._encryption_key
 
-            async with self._io_lock:
-                self._control = await self._hass.async_add_executor_job(
-                    partial(RemoteControl, self._host, self._port, **params)
-                )
+            self._control = await self._async_client_call(
+                partial(RemoteControl, self._host, self._port, **params)
+            )
 
             if during_setup:
                 await self.async_update()
@@ -396,23 +432,77 @@ class Remote:
 
     async def async_select_source(self, source: str) -> None:
         """Select the input of the TV."""
-        if self._input_sources:
-            if source not in self._input_sources:
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN, translation_key="invalid_source"
-                )
-            await self.async_send_control_key(
-                INPUT_COMMANDS[self._input_sources[source]]
+        if self._input_sources and source not in self._input_sources:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="invalid_source"
             )
-            self.source = source
-            self._async_notify_state_listeners()
-            return
-        await self._async_wait_for_network()
-        assert self._control is not None
-        await self._handle_errors(self._control.set_input, source)
-        self.source = source
+        self._source_request += 1
+        request, epoch = self._source_request, self._source_epoch
+        self._source_request_epoch = epoch
+        self.requested_source = source
+        self.source_request_status = "queued"
+        self._async_notify_state_listeners()
+        wire_started = False
 
-    async def async_send_key(self, key: Keys | str) -> None:
+        @callback
+        def still_current() -> None:
+            if self._closed:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                )
+            if request != self._source_request or epoch != self._source_epoch:
+                raise _RequestSuperseded
+            if self._requested_power is MediaPlayerState.OFF:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="tv_off"
+                )
+
+        @callback
+        def before_send() -> None:
+            nonlocal wire_started
+            still_current()
+            wire_started = True
+
+        try:
+            await self._async_wait_for_network(still_current)
+            self.source_request_status = "sending"
+            self._async_notify_state_listeners()
+            if self._input_sources:
+                await self.async_send_key(
+                    INPUT_COMMANDS[self._input_sources[source]],
+                    before_call=before_send,
+                )
+            else:
+                assert self._control is not None
+                await self._handle_errors(
+                    self._control.set_input, source, before_call=before_send
+                )
+        except _RequestSuperseded:
+            if request == self._source_request:
+                self.source_request_status = "cancelled"
+            return
+        except asyncio.CancelledError:
+            if request == self._source_request:
+                self.source_request_status = (
+                    "uncertain" if wire_started else "cancelled"
+                )
+            raise
+        except HomeAssistantError:
+            if request == self._source_request:
+                self.source_request_status = "failed"
+            raise
+        else:
+            self.source = source
+            if request == self._source_request:
+                self.source_request_status = (
+                    "sent" if self._input_sources else "confirmed"
+                )
+        finally:
+            self._async_notify_state_listeners()
+
+    async def async_send_key(
+        self, key: Keys | str, *, before_call: Callable[[], None] | None = None
+    ) -> None:
         """Send a key to the TV and handle exceptions."""
         try:
             key = getattr(Keys, key.upper())
@@ -420,7 +510,7 @@ class Remote:
             key = getattr(key, "value", key)
 
         assert self._control is not None
-        await self._handle_errors(self._control.send_key, key)
+        await self._handle_errors(self._control.send_key, key, before_call=before_call)
 
     async def async_send_control_key(self, key: Keys) -> None:
         """Send a navigation/input key only while network control is online."""
@@ -432,51 +522,75 @@ class Remote:
             )
 
     async def async_turn_on(self, context: Context | None) -> None:
-        """Turn on the TV."""
-        self._power_request += 1
-        request = self._power_request
-        if self._power_target is MediaPlayerState.ON:
-            return
-        async with self._power_lock:
-            await self._power_settled.wait()
-            if self._closed or request != self._power_request:
-                return
-            if self.state is MediaPlayerState.ON:
-                return
-            self._async_start_power_transition(MediaPlayerState.ON)
-            try:
-                if self._on_action is not None:
-                    await self._on_action.async_run(context=context)
-                else:
-                    await self.async_send_key(Keys.POWER)
-                await self.async_update()
-            except Exception, asyncio.CancelledError:
-                self._async_finish_power_transition()
-                self._async_notify_state_listeners()
-                raise
+        """Request On without repeating an in-progress wake."""
+        await self._async_set_power(MediaPlayerState.ON, context)
 
     async def async_turn_off(self) -> None:
-        """Turn off the TV."""
+        """Request Off without racing an in-progress wake or shutdown."""
+        await self._async_set_power(MediaPlayerState.OFF, None)
+
+    async def _async_set_power(
+        self, target: MediaPlayerState, context: Context | None
+    ) -> None:
+        """Keep latest intent separate from a serialized physical operation."""
         self._power_request += 1
         request = self._power_request
-        if self._power_target is MediaPlayerState.OFF:
+        self._requested_power = target
+        if target is MediaPlayerState.OFF:
+            self._source_epoch += 1
+        self._async_notify_state_listeners()
+        if self._power_target is target:
             return
-        async with self._power_lock:
-            await self._power_settled.wait()
-            if self._closed or request != self._power_request:
-                return
-            if self.state is MediaPlayerState.OFF:
-                return
-            self._async_start_power_transition(MediaPlayerState.OFF)
-            try:
-                await self.async_send_key(Keys.POWER)
-            except HomeAssistantError:
-                # Shutdown can close the response after accepting POWER. A read
-                # is safe; retransmitting the toggle is not.
-                await self.async_update()
+        started = False
+        deadline: asyncio.Timeout | None = None
+        try:
+            async with self._power_lock:
                 await self._power_settled.wait()
-                if self.reported_state is not MediaPlayerState.OFF:
-                    raise
+                if self._closed or request != self._power_request:
+                    return
+                if self.state is target:
+                    self._async_notify_state_listeners()
+                    return
+                self._async_start_power_transition(target)
+                started = True
+                if target is MediaPlayerState.ON:
+                    deadline = asyncio.timeout(POWER_TRANSITION_TIMEOUT)
+                    async with deadline:
+                        if self._on_action is not None:
+                            await self._on_action.async_run(context=context)
+                        else:
+                            await self.async_send_key(Keys.POWER)
+                        await self.async_update()
+                else:
+                    try:
+                        await self.async_send_key(Keys.POWER)
+                    except HomeAssistantError:
+                        # A dropped shutdown response can follow an applied toggle.
+                        await self.async_update()
+                        await self._power_settled.wait()
+                        if self.reported_state is not MediaPlayerState.OFF:
+                            raise
+        except TimeoutError as err:
+            if deadline is None or not deadline.expired():
+                self._async_notify_state_listeners()
+                raise
+            self._async_finish_power_transition()
+            self._async_notify_state_listeners()
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="power_unconfirmed"
+            ) from err
+        except asyncio.CancelledError:
+            if not started and request == self._power_request:
+                self._requested_power = self._power_target
+            if started and target is MediaPlayerState.ON:
+                self._source_epoch += 1
+            # Once started, the toggle may have reached the TV. Existing polling
+            # or the deadline must resolve it before another toggle is allowed.
+            self._async_notify_state_listeners()
+            raise
+        except Exception:
+            self._async_notify_state_listeners()
+            raise
 
     async def async_set_mute(self, enable: bool) -> None:
         """Set mute based on 'enable'."""
@@ -516,23 +630,58 @@ class Remote:
             if self._control is None:
                 return None
         try:
-            async with self._io_lock:
-                device_info = await self._hass.async_add_executor_job(
-                    self._control.get_device_info
-                )
+            device_info = await self._async_client_call(self._control.get_device_info)
         except OSError as err:
             _LOGGER.error("Could not fetch the device description: %s", err)
             return None
         else:
             return device_info
 
+    async def _async_client_call[_R, *_Ts](
+        self,
+        func: Callable[[*_Ts], _R],
+        *args: *_Ts,
+        before_call: Callable[[], None] | None = None,
+    ) -> _R:
+        """Keep the client serialized until executor work actually completes."""
+        async with self._io_lock:
+            if self._closed:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="command_failed"
+                )
+            if before_call is not None:
+                before_call()
+            job = asyncio.ensure_future(self._hass.async_add_executor_job(func, *args))
+            cancelled = False
+            while True:
+                try:
+                    result = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    if job.cancelled():
+                        raise
+                    cancelled = True
+                except Exception:
+                    if cancelled:
+                        raise asyncio.CancelledError from None
+                    raise
+                else:
+                    break
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
+
     async def _handle_errors[_R, *_Ts](
-        self, func: Callable[[*_Ts], _R], *args: *_Ts, update_state: bool = False
+        self,
+        func: Callable[[*_Ts], _R],
+        *args: *_Ts,
+        update_state: bool = False,
+        before_call: Callable[[], None] | None = None,
     ) -> _R | None:
         """Handle errors from func, set available and reconnect if needed."""
         try:
-            async with self._io_lock:
-                result = await self._hass.async_add_executor_job(func, *args)
+            result = await self._async_client_call(func, *args, before_call=before_call)
+        except _RequestSuperseded, HomeAssistantError:
+            raise
         except EncryptionRequired as err:
             _LOGGER.error(
                 "The connection couldn't be encrypted. Please reconfigure your TV"

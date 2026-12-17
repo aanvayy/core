@@ -1,5 +1,8 @@
 """Test helpers for Panasonic Viera."""
 
+import asyncio
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
 from unittest.mock import Mock, patch
 
 from panasonic_viera import TV_TYPE_ENCRYPTED, TV_TYPE_NONENCRYPTED, SOAPError
@@ -22,8 +25,10 @@ from homeassistant.components.panasonic_viera.const import (
     DOMAIN,
 )
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.typing import Undefined
+
+from tests.components.homekit.conftest import hk_driver, iid_storage  # noqa: F401
 
 MOCK_USER_INPUT = {
     CONF_HOST: "0.0.0.0",
@@ -155,3 +160,52 @@ async def legacy_entry(hass: HomeAssistant, mock_remote: Mock) -> MockConfigEntr
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     return entry
+
+
+@dataclass
+class WakeFlow:
+    """Hold an HA wake action open without sending physical commands."""
+
+    entry: MockConfigEntry
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    calls: int = 0
+    failure: Exception | None = None
+
+
+@pytest.fixture
+async def wake_flow(hass: HomeAssistant, mock_remote: Mock) -> AsyncGenerator[WakeFlow]:
+    """Configure the real action path with a controlled, mocked wake service."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MOCK_DEVICE_INFO[ATTR_UDN],
+        data={
+            **MOCK_CONFIG_DATA,
+            ATTR_DEVICE_INFO: MOCK_DEVICE_INFO,
+            CONF_ON_ACTION: [{"action": "test.wake"}],
+        },
+        options={CONF_INPUT_SOURCES: LEGACY_INPUT_SOURCES},
+    )
+    flow = WakeFlow(entry)
+
+    async def wake(call: ServiceCall) -> None:
+        flow.calls += 1
+        flow.started.set()
+        try:
+            await flow.release.wait()
+        except asyncio.CancelledError:
+            flow.cancelled.set()
+            raise
+        if flow.failure is not None:
+            raise flow.failure
+
+    hass.services.async_register("test", "wake", wake)
+    mock_remote.get_mute.side_effect = SOAPError()
+    mock_remote.list_inputs.side_effect = SOAPError()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    yield flow
+    flow.release.set()
+    await hass.config_entries.async_unload(entry.entry_id)

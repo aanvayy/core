@@ -96,7 +96,11 @@ class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
         if (
             self._remote.source_is_assumed
             and (last_state := await self.async_get_last_state()) is not None
-            and (source := last_state.attributes.get(ATTR_INPUT_SOURCE))
+            and (
+                source := last_state.attributes.get(
+                    "last_sent_source", last_state.attributes.get(ATTR_INPUT_SOURCE)
+                )
+            )
             in (self._remote.source_list or [])
         ):
             self._remote.source = source
@@ -111,11 +115,14 @@ class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
         attributes: dict[str, Any] = {
             "network_ready": self._remote.network_ready,
             "power_transition": self._remote.power_transition,
+            "requested_source": self._remote.requested_source,
+            "source_request_status": self._remote.source_request_status,
         }
         if self._remote.source_is_assumed:
             attributes["source_is_assumed"] = True
-            if self._remote.source is not None:
-                attributes[ATTR_INPUT_SOURCE] = self._remote.source
+            attributes["last_sent_source"] = self._remote.source
+            if self._remote.reported_source is not None:
+                attributes[ATTR_INPUT_SOURCE] = self._remote.reported_source
         return attributes
 
     @property
@@ -155,7 +162,7 @@ class PanasonicVieraTVEntity(MediaPlayerEntity, RestoreEntity):
     @override
     def source(self) -> str | None:
         """Name of the current input source."""
-        return self._remote.source
+        return self._remote.reported_source
 
     @property
     @override
