@@ -253,8 +253,13 @@ class LgIrConfigFlow(ConfigFlow, domain=DOMAIN):
                     entry, data={CONF_DEVICE_TYPE: device_type, **user_input}
                 )
 
+        suggested = dict(entry.data)
+        if sensor := suggested.pop(CONF_TEMPERATURE_SENSOR, None):
+            if entity_id := er.async_resolve_entity_id(er.async_get(self.hass), sensor):
+                suggested[CONF_TEMPERATURE_SENSOR] = entity_id
+
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=self.add_suggested_values_to_schema(data_schema, entry.data),
+            data_schema=self.add_suggested_values_to_schema(data_schema, suggested),
             errors=errors,
         )

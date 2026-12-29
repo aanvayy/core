@@ -43,14 +43,19 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import (
+    CALLBACK_TYPE,
     Event,
     EventStateChangedData,
     HomeAssistant,
     State,
     callback,
 )
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_entity_registry_updated_event,
+    async_track_state_change_event,
+)
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
@@ -204,7 +209,8 @@ class LgAcClimateEntity(LgIrEntity, InfraredEmitterConsumerEntity, RestoreClimat
         """Initialize LG AC climate entity."""
         super().__init__(entry, unique_id_suffix="climate", device_name="LG AC")
         self._infrared_emitter_entity_id = emitter_entity_id
-        self._temperature_sensor = entry.data.get(CONF_TEMPERATURE_SENSOR)
+        self._entry = entry
+        self._sensor_listeners: list[CALLBACK_TYPE] = []
         self._attr_native_current_temperature = None
 
         configured_modes = entry.data.get(
@@ -237,17 +243,9 @@ class LgAcClimateEntity(LgIrEntity, InfraredEmitterConsumerEntity, RestoreClimat
         """Restore the assumed state, as infrared cannot read it back from the AC."""
         await super().async_added_to_hass()
 
-        if self._temperature_sensor:
-            self.async_on_remove(
-                async_track_state_change_event(
-                    self.hass,
-                    [self._temperature_sensor],
-                    self._async_temperature_changed,
-                )
-            )
-            self._update_external_temperature(
-                self.hass.states.get(self._temperature_sensor)
-            )
+        if self._entry.data.get(CONF_TEMPERATURE_SENSOR):
+            self.async_on_remove(self._async_untrack_temperature_sensor)
+            self._async_track_temperature_sensor()
 
         last_extra_data = await self.async_get_last_extra_data()
         if (
@@ -284,6 +282,52 @@ class LgAcClimateEntity(LgIrEntity, InfraredEmitterConsumerEntity, RestoreClimat
             swing_h := last_state.attributes.get(ATTR_SWING_HORIZONTAL_MODE)
         ) in _HA_SWING_H_TO_LIB:
             self._attr_swing_horizontal_mode = swing_h
+
+    @callback
+    def _async_untrack_temperature_sensor(self) -> None:
+        """Detach both listeners when the sensor changes or the AC unloads."""
+        for unsubscribe in self._sensor_listeners:
+            unsubscribe()
+        self._sensor_listeners.clear()
+
+    @callback
+    def _async_track_temperature_sensor(self) -> None:
+        """Resolve the sensor identity before reading or subscribing to its state."""
+        registry = er.async_get(self.hass)
+        selected = self._entry.data[CONF_TEMPERATURE_SENSOR]
+        entity_id = er.async_resolve_entity_id(registry, selected)
+        if entity_id is None or not entity_id.startswith("sensor."):
+            self._update_external_temperature(None)
+            return
+
+        # Registered sensors keep their UUID across renames, including while
+        # the AC is unloaded. State-only sensors can still be tracked by name.
+        if (sensor := registry.async_get(entity_id)) and selected != sensor.id:
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                data={**self._entry.data, CONF_TEMPERATURE_SENSOR: sensor.id},
+            )
+
+        self._sensor_listeners = [
+            async_track_entity_registry_updated_event(
+                self.hass, entity_id, self._async_sensor_registry_changed
+            ),
+            async_track_state_change_event(
+                self.hass, [entity_id], self._async_temperature_changed
+            ),
+        ]
+        self._update_external_temperature(self.hass.states.get(entity_id))
+
+    @callback
+    def _async_sensor_registry_changed(
+        self, event: Event[er.EventEntityRegistryUpdatedData]
+    ) -> None:
+        """Follow the sensor without reloading the AC or sending IR."""
+        if event.data["action"] == "update" and "old_entity_id" not in event.data:
+            return
+        self._async_untrack_temperature_sensor()
+        self._async_track_temperature_sensor()
+        self.async_write_ha_state()
 
     @callback
     def _async_temperature_changed(self, event: Event[EventStateChangedData]) -> None:

@@ -1311,3 +1311,49 @@ async def test_external_temperature_removal_and_unload(
     await hass.async_block_till_done()
     assert hass.states.get(_CLIMATE_ENTITY_ID) is unloaded_state
     assert not mock_infrared_emitter_entity.send_command_calls
+
+
+@pytest.mark.parametrize("extra_entry_data", [_TEMPERATURE_ENTRY_DATA])
+async def test_external_sensor_identity(
+    hass: HomeAssistant,
+    entity_registry: er.EntityRegistry,
+    init_integration: MockConfigEntry,
+    mock_infrared_emitter_entity: MockInfraredEmitterEntity,
+) -> None:
+    """Follow late registration and renames without adopting a reused name."""
+    attrs = {ATTR_UNIT_OF_MEASUREMENT: UnitOfTemperature.CELSIUS}
+    sensor = entity_registry.async_get_or_create(
+        "sensor", "test", "room", suggested_object_id="room_temperature"
+    )
+    hass.states.async_set(sensor.entity_id, "22", attrs)
+    await hass.async_block_till_done()
+    assert init_integration.data[CONF_TEMPERATURE_SENSOR] == sensor.id
+    assert hass.states.get(_CLIMATE_ENTITY_ID).attributes["current_temperature"] == 22
+
+    renamed = entity_registry.async_update_entity(
+        sensor.entity_id, new_entity_id="sensor.renamed"
+    )
+    await hass.async_block_till_done()
+    hass.states.async_set(renamed.entity_id, "23", attrs)
+    hass.states.async_set(sensor.entity_id, "99", attrs)
+    await hass.async_block_till_done()
+    assert hass.states.get(_CLIMATE_ENTITY_ID).attributes["current_temperature"] == 23
+
+    assert await hass.config_entries.async_unload(init_integration.entry_id)
+    moved = entity_registry.async_update_entity(
+        renamed.entity_id, new_entity_id="sensor.moved"
+    )
+    hass.states.async_set(moved.entity_id, "24", attrs)
+    assert await hass.config_entries.async_setup(init_integration.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(_CLIMATE_ENTITY_ID).attributes["current_temperature"] == 24
+
+    entity_registry.async_remove(moved.entity_id)
+    await hass.async_block_till_done()
+    entity_registry.async_get_or_create(
+        "sensor", "test", "different", suggested_object_id="moved"
+    )
+    hass.states.async_set(moved.entity_id, "98", attrs)
+    await hass.async_block_till_done()
+    assert hass.states.get(_CLIMATE_ENTITY_ID).attributes["current_temperature"] is None
+    assert not mock_infrared_emitter_entity.send_command_calls

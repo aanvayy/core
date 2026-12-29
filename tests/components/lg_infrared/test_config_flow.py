@@ -25,6 +25,7 @@ from homeassistant.components.lg_infrared.const import (
     LGDeviceType,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState, ConfigFlowResult
+from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.helpers import entity_registry as er
@@ -611,11 +612,17 @@ async def test_reconfigure_flow_no_infrared_emitters(
     "sensor_data", [{}, {CONF_TEMPERATURE_SENSOR: "sensor.replacement"}]
 )
 async def test_reconfigure_temperature_sensor(
+    entity_registry: er.EntityRegistry,
     hass: HomeAssistant,
     init_integration: MockConfigEntry,
     sensor_data: dict[str, str],
 ) -> None:
     """Suggest the selected sensor and allow replacing or clearing it."""
+    sensor = entity_registry.async_get_or_create(
+        "sensor", "test", "original", suggested_object_id="original"
+    )
+    await hass.async_block_till_done()
+    assert init_integration.data[CONF_TEMPERATURE_SENSOR] == sensor.id
     result = await init_integration.start_reconfigure_flow(hass)
     assert (
         get_schema_suggested_value(
@@ -636,3 +643,35 @@ async def test_reconfigure_temperature_sensor(
     assert result["reason"] == "reconfigure_successful"
     assert init_integration.data == {CONF_DEVICE_TYPE: LGDeviceType.AC, **data}
     assert init_integration.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize("selector", ["id", "entity_id"])
+async def test_ac_sensor_uuid(
+    selector: str,
+    hass: HomeAssistant,
+    entity_registry: er.EntityRegistry,
+    mock_infrared_emitter_entity: MockInfraredEmitterEntity,
+) -> None:
+    """Read and subscribe to the sensor selected by UUID or entity ID."""
+    sensor = entity_registry.async_get_or_create("sensor", "test", "room")
+    attrs = {ATTR_UNIT_OF_MEASUREMENT: UnitOfTemperature.CELSIUS}
+    hass.states.async_set(sensor.entity_id, "23", attrs)
+    result = await _async_start_flow(hass, LGDeviceType.AC)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={
+            CONF_INFRARED_ENTITY_ID: mock_infrared_emitter_entity_id,
+            CONF_HVAC_MODES: [HVACMode.COOL],
+            CONF_TEMPERATURE_SENSOR: getattr(sensor, selector),
+        },
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert hass.states.get("climate.lg_ac").attributes["current_temperature"] == 23
+    hass.states.async_set(sensor.entity_id, "24", attrs)
+    await hass.async_block_till_done()
+    assert hass.states.get("climate.lg_ac").attributes["current_temperature"] == 24
+
+    entry = result["result"]
+    assert entry.data[CONF_TEMPERATURE_SENSOR] == sensor.id
+    assert not mock_infrared_emitter_entity.send_command_calls
