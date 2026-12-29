@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from functools import partial
+from http.client import HTTPException
 import logging
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -225,6 +226,19 @@ class Remote:
             self._control = None
             self.state = MediaPlayerState.OFF
             self.available = self._on_action is not None
+
+    async def async_select_input_key(self, key: Keys) -> None:
+        """Select an input by remote key without treating a failure as standby."""
+        if self.state is not MediaPlayerState.ON or self._control is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="tv_off"
+            )
+        try:
+            await self._hass.async_add_executor_job(self._control.send_key, key)
+        except (EncryptionRequired, HTTPException, OSError, SOAPError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="input_failed"
+            ) from err
 
     async def async_update(self) -> None:
         """Update device data."""

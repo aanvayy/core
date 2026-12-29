@@ -25,5 +25,34 @@
         "title": "Set up your TV"
       }
     }
+  },
+  "exceptions": {
+    "input_failed": {
+      "message": "Could not send the input command to the TV."
+    },
+    "tv_off": {
+      "message": "Turn on the TV before selecting an input."
+    },
+    "unknown_input": {
+      "message": "No input is configured for {source}."
+    }
+  },
+  "options": {
+    "error": {
+      "duplicate_name": "Give each input a different name."
+    },
+    "step": {
+      "init": {
+        "data": {
+          "hdmi1": "HDMI 1",
+          "hdmi2": "HDMI 2",
+          "hdmi3": "HDMI 3",
+          "hdmi4": "HDMI 4",
+          "tv": "TV"
+        },
+        "description": "If your TV does not list its inputs, name the ones you use. Leave unused inputs blank. The selected name reflects the last command sent by Home Assistant. If the TV reports its inputs, those take priority.",
+        "title": "Input names"
+      }
+    }
   }
 }
